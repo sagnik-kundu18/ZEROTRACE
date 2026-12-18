@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { ApiErrorResponse, ScanApiResponse, ScanReport, ScanType } from '../types/virustotal.ts';
 import { computeFileSha256, formatBytes } from '../utils/crypto.ts';
+import { ApiClientError, safeFetchJson } from '../utils/http.ts';
 import {
   MAX_DIRECT_UPLOAD_BYTES,
   validateDomainOrIpInput,
@@ -155,19 +156,10 @@ export function ScannerPanel({ onReportReady, focusSignal }: ScannerPanelProps) 
         scanType,
         resolvedType,
       });
-      const res = await fetch(`/api/analysis/${encodeURIComponent(analysisId)}?${params.toString()}`, {
-        signal: controller.signal,
-      });
-
-      const data = (await res.json()) as ScanApiResponse | ApiErrorResponse;
-      if (!res.ok) {
-        const apiErr = data as ApiErrorResponse;
-        const err = new Error(apiErr.error || 'Analysis polling failed.');
-        (err as Error & { code?: ApiErrorResponse['code'] }).code = apiErr.code;
-        throw err;
-      }
-
-      const payload = data as ScanApiResponse;
+      const payload = await safeFetchJson<ScanApiResponse>(
+        `/api/analysis/${encodeURIComponent(analysisId)}?${params.toString()}`,
+        { signal: controller.signal }
+      );
       if (payload.status === 'completed') {
         return payload.report;
       }
@@ -203,22 +195,13 @@ export function ScannerPanel({ onReportReady, focusSignal }: ScannerPanelProps) 
             : 'Checking VirusTotal URL intelligence...'
         );
 
-        const res = await fetch('/api/scan/url', {
+        const payload = await safeFetchJson<ScanApiResponse>('/api/scan/url', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ url: check.normalized, forceRescan }),
           signal: controller.signal,
         });
 
-        const data = (await res.json()) as ScanApiResponse | ApiErrorResponse;
-        if (!res.ok) {
-          const apiErr = data as ApiErrorResponse;
-          setErrorMessage(apiErr.error);
-          setErrorCode(apiErr.code ?? 'UPSTREAM_ERROR');
-          return;
-        }
-
-        const payload = data as ScanApiResponse;
         const report =
           payload.status === 'completed'
             ? payload.report
@@ -245,22 +228,13 @@ export function ScannerPanel({ onReportReady, focusSignal }: ScannerPanelProps) 
         setScanning(true);
         setStatusMessage(`Looking up ${check.algorithm} hash on VirusTotal...`);
 
-        const res = await fetch('/api/scan/lookup', {
+        const payload = await safeFetchJson<ScanApiResponse>('/api/scan/lookup', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ type: 'hash', target: check.normalized }),
           signal: controller.signal,
         });
 
-        const data = (await res.json()) as ScanApiResponse | ApiErrorResponse;
-        if (!res.ok) {
-          const apiErr = data as ApiErrorResponse;
-          setErrorMessage(apiErr.error);
-          setErrorCode(apiErr.code ?? 'UPSTREAM_ERROR');
-          return;
-        }
-
-        const payload = data as ScanApiResponse;
         if (payload.status === 'completed') {
           onReportReady(payload.report);
         }
@@ -280,22 +254,13 @@ export function ScannerPanel({ onReportReady, focusSignal }: ScannerPanelProps) 
           `Querying VirusTotal ${check.kind === 'domain' ? 'domain' : 'IP address'} intelligence...`
         );
 
-        const res = await fetch('/api/scan/lookup', {
+        const payload = await safeFetchJson<ScanApiResponse>('/api/scan/lookup', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ type: 'domain_ip', target: check.normalized }),
           signal: controller.signal,
         });
 
-        const data = (await res.json()) as ScanApiResponse | ApiErrorResponse;
-        if (!res.ok) {
-          const apiErr = data as ApiErrorResponse;
-          setErrorMessage(apiErr.error);
-          setErrorCode(apiErr.code ?? 'UPSTREAM_ERROR');
-          return;
-        }
-
-        const payload = data as ScanApiResponse;
         if (payload.status === 'completed') {
           onReportReady(payload.report);
         }
@@ -318,30 +283,32 @@ export function ScannerPanel({ onReportReady, focusSignal }: ScannerPanelProps) 
         setStatusMessage('Checking existing VirusTotal report by SHA-256...');
 
         // Step 1: Always check hash lookup first so known files return instantly without uploading
-        const hashLookupRes = await fetch('/api/scan/lookup', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            type: 'hash',
-            target: sha256,
-            fileName: selectedFile.file.name,
-            fileSize: selectedFile.file.size,
-          }),
-          signal: controller.signal,
-        });
+        try {
+          const hashPayload = await safeFetchJson<ScanApiResponse>('/api/scan/lookup', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              type: 'hash',
+              target: sha256,
+              fileName: selectedFile.file.name,
+              fileSize: selectedFile.file.size,
+            }),
+            signal: controller.signal,
+          });
 
-        if (hashLookupRes.ok) {
-          const hashPayload = (await hashLookupRes.json()) as ScanApiResponse;
           if (hashPayload.status === 'completed') {
             onReportReady(hashPayload.report);
             return;
           }
-        } else {
-          const hashErr = (await hashLookupRes.json()) as ApiErrorResponse;
-          if (hashErr.code !== 'NOT_FOUND') {
-            setErrorMessage(hashErr.error);
-            setErrorCode(hashErr.code ?? 'UPSTREAM_ERROR');
-            return;
+        } catch (lookupErr) {
+          // Only fall through to direct file upload when VirusTotal explicitly has no record (404 JSON from our API)
+          const isVtRecordNotFound =
+            lookupErr instanceof ApiClientError &&
+            lookupErr.code === 'NOT_FOUND' &&
+            lookupErr.status === 404 &&
+            !lookupErr.message.startsWith('API endpoint ');
+          if (!isVtRecordNotFound) {
+            throw lookupErr;
           }
         }
 
@@ -359,21 +326,12 @@ export function ScannerPanel({ onReportReady, focusSignal }: ScannerPanelProps) 
         const formData = new FormData();
         formData.append('file', selectedFile.file);
 
-        const uploadRes = await fetch('/api/scan/file', {
+        const payload = await safeFetchJson<ScanApiResponse>('/api/scan/file', {
           method: 'POST',
           body: formData,
           signal: controller.signal,
         });
 
-        const uploadData = (await uploadRes.json()) as ScanApiResponse | ApiErrorResponse;
-        if (!uploadRes.ok) {
-          const apiErr = uploadData as ApiErrorResponse;
-          setErrorMessage(apiErr.error);
-          setErrorCode(apiErr.code ?? 'UPSTREAM_ERROR');
-          return;
-        }
-
-        const payload = uploadData as ScanApiResponse;
         const report =
           payload.status === 'completed'
             ? payload.report
@@ -391,9 +349,14 @@ export function ScannerPanel({ onReportReady, focusSignal }: ScannerPanelProps) 
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
-      const typedErr = err as Error & { code?: ApiErrorResponse['code'] };
+      if (err instanceof ApiClientError) {
+        setErrorMessage(err.message);
+        setErrorCode(err.code ?? 'UPSTREAM_ERROR');
+        return;
+      }
+      const typedErr = err as Error;
       setErrorMessage(typedErr.message || 'Unable to complete the scan request.');
-      setErrorCode(typedErr.code ?? 'UPSTREAM_ERROR');
+      setErrorCode('UPSTREAM_ERROR');
     } finally {
       setScanning(false);
       setStatusMessage(null);
