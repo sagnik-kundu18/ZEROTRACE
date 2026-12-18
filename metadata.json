@@ -1,0 +1,6 @@
+{
+  "name": "ZeroTrace",
+  "description": "Fast threat scanner powered by VirusTotal API v3 for URLs, files, hashes, domains, and IP addresses.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
